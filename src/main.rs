@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -55,10 +56,10 @@ fn main() {
         std::process::exit(1);
     };
 
-    ui_print(obfstr!("Target: Redmi/lineage_stone/stone:17/CP2A.260605.016/eng.rimaki.20260919.082804:userdebug/release-keys"));
+    ui_print(obfstr!("Target: Redmi/lineage_stone/stone:17/CQ2A.260915.001-CP2A.260605.016/eng.rimaki:userdebug/release-keys"));
     ui_print(obfstr!("------------------------------------------"));
-    ui_print(obfstr!("	Rom: HyperOS BETA 4.0.0.7.XPCMIXM.D01	"));
-    ui_print(obfstr!("	From: Xiaomi 15				"));
+    ui_print(obfstr!("	Rom: HyperOS 4.0.7.0.XPKCNXM 		"));
+    ui_print(obfstr!("	From: Redmi K90				"));
     ui_print(obfstr!("	Android: 17 CP2A.260605.016		"));
     ui_print(obfstr!("------------------------------------------"));
 
@@ -77,33 +78,27 @@ fn main() {
 
     let expected_hash = stem.rsplit('-').next().unwrap_or("");
     if expected_hash.len() != 10 || !expected_hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        abort(&format!(
-            "Invalid ZIP name '{}'! Missing 10-character MD5 hash suffix (e.g. filename-<10-char-md5>.zip).",
-            file_name
-        ));
+        abort("Zip is Corrupted!");
     }
-
-    ui_print(obfstr!("Verifying ZIP integrity (anti-corruption)..."));
-    ui_print(&format!("{} {}", obfstr!("Expected MD5 (10-char):"), expected_hash));
 
     let mut hasher = Md5::new();
     let zip_handle = match fs::File::open(&zip_file) {
         Ok(f) => f,
-        Err(e) => {
-            abort(&format!("Failed to open ZIP file '{}': {}", zip_file, e));
+        Err(_) => {
+            abort("Zip is Corrupted!");
             return;
         }
     };
 
     let mut reader = std::io::BufReader::with_capacity(2 * 1024 * 1024, zip_handle);
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
 
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buffer[..n]),
-            Err(e) => {
-                abort(&format!("Error reading ZIP file during MD5 check: {}", e));
+            Err(_) => {
+                abort("Zip is Corrupted!");
             }
         }
     }
@@ -113,14 +108,8 @@ fn main() {
     let calculated_hash = &calculated_full_md5[..10];
 
     if !calculated_hash.eq_ignore_ascii_case(expected_hash) {
-        abort(&format!(
-            "MD5 Mismatch! ZIP is corrupted!\nExpected: {}\nGot:      {} (Full: {})",
-            expected_hash, calculated_hash, calculated_full_md5
-        ));
+        abort("Zip is Corrupted!");
     }
-
-    ui_print(&format!("{} {}", obfstr!("MD5 Check OK:"), calculated_hash));
-    ui_print(obfstr!("------------------------------------------"));
 
 
     let bin_tmp = "/tmp/bin";
@@ -152,7 +141,78 @@ fn main() {
     let unzip_s = format!("{}/unzip_64", bin_tmp); // This is now our static 7za
     let rprop = "/system/bin/resetprop";
 
-    let logical_parts = vec!["odm", "product", "system", "system_ext", "vendor", "mi_ext", "mi_product"];
+    let static_parts = ["boot", "vendor_boot", "dtbo"];
+
+    // Scan ZIP once using 7za l -slt to auto-discover logical & kernel images before nuking anything
+    let list_output = match Command::new(&unzip_s)
+        .args(&["l", "-slt", &zip_file])
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(_) => {
+            abort("Failed to inspect ZIP contents!");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            abort(&format!("Failed to run archive tool: {}", e));
+            std::process::exit(1);
+        }
+    };
+
+    let mut logical_images: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut static_images: BTreeMap<String, String> = BTreeMap::new();
+
+    {
+        let out_str = String::from_utf8_lossy(&list_output.stdout);
+        let mut in_entries = false;
+        let mut cur_path = String::new();
+        let mut cur_size = String::new();
+
+        let mut commit_entry = |path: &mut String, size: &mut String| {
+            if !path.is_empty() && !size.is_empty() && size != "0" {
+                let is_in_images = path.starts_with("images/");
+                let rel = path.strip_prefix("images/").unwrap_or(path.as_str());
+                if !rel.contains('/') {
+                    if let Some(part_name) = rel.strip_suffix(".img") {
+                        if !part_name.is_empty() {
+                            if static_parts.contains(&part_name) {
+                                if is_in_images || !static_images.contains_key(part_name) {
+                                    static_images.insert(part_name.to_string(), path.clone());
+                                }
+                            } else if is_in_images || !logical_images.contains_key(part_name) {
+                                logical_images.insert(part_name.to_string(), (path.clone(), size.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            path.clear();
+            size.clear();
+        };
+
+        for line in out_str.lines() {
+            let trimmed = line.trim();
+            if !in_entries {
+                if trimmed.starts_with("----------") {
+                    in_entries = true;
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                commit_entry(&mut cur_path, &mut cur_size);
+            } else if let Some(val) = trimmed.strip_prefix("Path = ") {
+                commit_entry(&mut cur_path, &mut cur_size);
+                cur_path = val.trim().to_string();
+            } else if let Some(val) = trimmed.strip_prefix("Size = ") {
+                cur_size = val.trim().to_string();
+            }
+        }
+        commit_entry(&mut cur_path, &mut cur_size);
+    }
+
+    if logical_images.is_empty() {
+        abort("No logical partition images found in the ZIP!");
+    }
 
     let unmount_partition = |mount_point: &str| {
         // Force lazy unmount (Toybox frees loop devices by default, -D prevents it)
@@ -162,13 +222,6 @@ fn main() {
             .stderr(Stdio::null())
             .status();
     };
-
-    for part in &logical_parts {
-        unmount_partition(&format!("/{}", part));
-        if *part == "system" {
-            unmount_partition("/system_root");
-        }
-    }
 
     let cur_slot_output = Command::new(&bctl)
         .arg("get-current-slot")
@@ -203,19 +256,56 @@ fn main() {
 
     ui_print(obfstr!("Nuking old dynamic partitions..."));
 
-    for p in &logical_parts {
-        let t_part = format!("{}_{}", p, l_suffix);
-        let c_part = format!("{}_{}", p, l_cur);
-        
-        let _ = Command::new(&lptool).args(&["--slot", "0", "--unmap", &t_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "1", "--unmap", &t_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "0", "--unmap", &c_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "1", "--unmap", &c_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        
-        let _ = Command::new(&lptool).args(&["--slot", "0", "--remove", &t_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "1", "--remove", &t_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "0", "--remove", &c_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new(&lptool).args(&["--slot", "1", "--remove", &c_part]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let mut partitions_to_purge = BTreeSet::new();
+
+    // Dynamic discovery from lptools --get-info across slots, suffixes, and explicit QTI groups
+    let info_queries: &[&[&str]] = &[
+        &["--slot", "0", "--suffix", "_a", "--get-info"],
+        &["--slot", "1", "--suffix", "_b", "--get-info"],
+        &["--slot", "0", "--suffix", "_a", "--group", "qti_dynamic_partitions_a", "--get-info"],
+        &["--slot", "1", "--suffix", "_b", "--group", "qti_dynamic_partitions_b", "--get-info"],
+        &["--slot", "0", "--suffix", "_b", "--group", "qti_dynamic_partitions_b", "--get-info"],
+        &["--slot", "1", "--suffix", "_a", "--group", "qti_dynamic_partitions_a", "--get-info"],
+    ];
+
+    for query_args in info_queries {
+        if let Ok(output) = Command::new(&lptool).args(*query_args).output() {
+            let out_str = String::from_utf8_lossy(&output.stdout);
+            for line in out_str.lines() {
+                if let Some(pos) = line.find("NamePartInGroup->") {
+                    let after = &line[pos + "NamePartInGroup->".len()..];
+                    if let Some(name) = after.split_whitespace().next() {
+                        let name = name.trim();
+                        if !name.is_empty() {
+                            partitions_to_purge.insert(name.to_string());
+                            if let Some(base) = name.strip_suffix("_a") {
+                                partitions_to_purge.insert(format!("{}_b", base));
+                            } else if let Some(base) = name.strip_suffix("_b") {
+                                partitions_to_purge.insert(format!("{}_a", base));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for part_name in &partitions_to_purge {
+        let base_name = part_name
+            .strip_suffix("_a")
+            .or_else(|| part_name.strip_suffix("_b"))
+            .unwrap_or(part_name);
+
+        unmount_partition(&format!("/{}", base_name));
+        if base_name == "system" {
+            unmount_partition("/system_root");
+        }
+
+        let _ = Command::new(&lptool).args(&["--slot", "0", "--unmap", part_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new(&lptool).args(&["--slot", "1", "--unmap", part_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+
+        let _ = Command::new(&lptool).args(&["--slot", "0", "--remove", part_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new(&lptool).args(&["--slot", "1", "--remove", part_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 
     let _ = Command::new(&lptool).args(&["--slot", "0", "--clear-cow"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -223,46 +313,8 @@ fn main() {
 
     ui_print(obfstr!("Flashing logical partitions..."));
 
-    for part in logical_parts {
+    for (part, (img_path, size_str)) in &logical_images {
         let target_part = format!("{}_{}", part, l_suffix);
-        let mut img_path = String::new();
-        let mut size_str = String::new();
-        
-        let paths_to_try = vec![
-            format!("images/{}.img", part),
-            format!("{}.img", part),
-        ];
-
-        for path in &paths_to_try {
-            // Use 7za l -slt for robust size detection
-            let output = Command::new(&unzip_s)
-                .args(&["l", "-slt", &zip_file, path])
-                .output();
-
-            if let Ok(out) = output {
-                let out_str = String::from_utf8_lossy(&out.stdout);
-                for line in out_str.lines() {
-                    if line.starts_with("Size =") {
-                        let size = line.split('=').last().unwrap_or("0").trim();
-                        if size != "0" {
-                            size_str = size.to_string();
-                            img_path = path.clone();
-                            break;
-                        }
-                    }
-                }
-            }
-            if !img_path.is_empty() { break; }
-        }
-
-        if img_path.is_empty() {
-            if part == "mi_ext" {
-                ui_print(&format!("No '{}' image found, skipping (optional)...", part));
-                continue;
-            } else {
-                abort(&format!("Whoops! '{}' image is missing from the zip!", part));
-            }
-        }
 
         let size_num: u64 = size_str.parse().unwrap_or(0);
         if size_num == 0 {
@@ -310,13 +362,25 @@ fn main() {
         }
         
         // 7za x -so zipfile path | dd ...
-        let mut unzip_proc = Command::new(&unzip_s)
+        let mut unzip_proc = match Command::new(&unzip_s)
             .args(&["x", "-so", &zip_file, &img_path])
             .stdout(Stdio::piped())
             .spawn()
-            .expect("Failed to open data stream");
+        {
+            Ok(p) => p,
+            Err(e) => {
+                abort(&format!("Failed to open data stream for '{}': {}", part, e));
+                std::process::exit(1);
+            }
+        };
 
-        let unzip_stdout = unzip_proc.stdout.take().expect("Failed to open data source");
+        let unzip_stdout = match unzip_proc.stdout.take() {
+            Some(s) => s,
+            None => {
+                abort(&format!("Failed to open data source for '{}'!", part));
+                std::process::exit(1);
+            }
+        };
 
         let dd_status = Command::new("dd")
             .args(&[&format!("of={}", mapper_path), "bs=1M", "conv=fsync"])
@@ -333,42 +397,39 @@ fn main() {
         }
         
         let _ = Command::new(&lptool)
-            .args(&["--unmap", &target_part])
+            .args(&["--slot", target_idx, "--suffix", &format!("_{}", l_suffix), "--unmap", &target_part])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
 
     ui_print(obfstr!("Flashing kernel images..."));
-    let static_parts = vec!["boot", "vendor_boot", "dtbo"];
-    for spart in static_parts {
-        let simg_path = format!("images/{}.img", spart);
-        let target_spart = format!("{}_{}", spart, l_suffix);
-        
-        let unzip_l_output = Command::new(&unzip_s)
-            .args(&["l", &zip_file, &simg_path])
-            .output();
-
-        let mut exists = false;
-        if let Ok(output) = unzip_l_output {
-            let output_str = String::from_utf8_lossy(&output.stdout);
-            if output_str.contains(&simg_path) {
-                exists = true;
-            }
-        }
-
-        if exists {
+    for spart in &static_parts {
+        if let Some(simg_path) = static_images.get(*spart) {
+            let target_spart = format!("{}_{}", spart, l_suffix);
             ui_print(&format!("{} {}", obfstr!("Flashing"), spart));
-            let mut unzip_static = Command::new(&unzip_s)
-                .args(&["x", "-so", &zip_file, &simg_path])
+            let mut unzip_static = match Command::new(&unzip_s)
+                .args(&["x", "-so", &zip_file, simg_path])
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("Failed to open kernel stream");
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    abort(&format!("Failed to open kernel stream for '{}': {}", spart, e));
+                    std::process::exit(1);
+                }
+            };
 
-            let unzip_static_stdout = unzip_static.stdout.take().expect("Failed to open kernel source");
+            let unzip_static_stdout = match unzip_static.stdout.take() {
+                Some(s) => s,
+                None => {
+                    abort(&format!("Failed to open kernel source for '{}'!", spart));
+                    std::process::exit(1);
+                }
+            };
 
             let dd_status = Command::new("dd")
-                .args(&[&format!("of=/dev/block/by-name/{}", target_spart), "bs=1M"])
+                .args(&[&format!("of=/dev/block/by-name/{}", target_spart), "bs=1M", "conv=fsync"])
                 .stdin(unzip_static_stdout)
                 .status();
 
